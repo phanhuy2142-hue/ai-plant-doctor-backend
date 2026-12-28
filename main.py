@@ -1,12 +1,16 @@
-import io, os
+import io, os, asyncio
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
 import torch
 from transformers import AutoImageProcessor, AutoModelForImageClassification
+from google import genai
+from google.genai import types
 
 MODEL_ID = os.getenv('MODEL_ID', 'neghani/plantvillage-resnet18')
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.8-flash')
 app = FastAPI(title='AI Plant Doctor API', version='1.0.0')
 app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=False, allow_methods=['*'], allow_headers=['*'])
 processor = None
@@ -32,6 +36,31 @@ def root():
 def health():
     return {'ready': model is not None, 'model': MODEL_ID, 'device': DEVICE, 'error': load_error}
 
+def analyze_with_gemini(image_bytes: bytes, mime_type: str, resnet_prediction: str):
+    """Optional second opinion. Never blocks the ResNet result if Gemini is unavailable."""
+    if not GEMINI_API_KEY:
+        return {"enabled": False, "analysis": None, "message": "Gemini chưa được cấu hình trên máy chủ."}
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        prompt = (
+            "Bạn là trợ lý quan sát sức khỏe cây trồng. Hãy phân tích thận trọng ảnh lá cây này bằng tiếng Việt. "
+            "Mô hình phân loại ResNet18 đang dự đoán: '" + resnet_prediction + "'. "
+            "Đây chỉ là thông tin tham khảo, không được mặc định dự đoán đó là đúng. "
+            "Nêu: (1) dấu hiệu thực sự nhìn thấy trong ảnh, (2) khả năng phù hợp hoặc không phù hợp với dự đoán ResNet, "
+            "(3) các nguyên nhân khác có thể giống dấu hiệu này, (4) cách kiểm tra/ chăm sóc an toàn ở mức phổ thông. "
+            "Nếu ảnh không rõ, không thấy lá, hoặc không đủ cơ sở xác định bệnh thì phải nói rõ không thể kết luận. "
+            "Không khẳng định chắc chắn chỉ từ một ảnh và không tự bịa chi tiết không nhìn thấy."
+        )
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt, types.Part.from_bytes(data=image_bytes, mime_type=mime_type)],
+        )
+        return {"enabled": True, "model": GEMINI_MODEL, "analysis": response.text or "Gemini không trả về nội dung."}
+    except Exception as exc:
+        # Keep the primary classifier available even if the optional service fails.
+        return {"enabled": True, "model": GEMINI_MODEL, "analysis": None,
+                "error": "Không thể phân tích bằng Gemini lúc này.", "detail": str(exc)[:300]}
+
 @app.post('/predict')
 async def predict(file: UploadFile = File(...)):
     if model is None or processor is None:
@@ -56,11 +85,16 @@ async def predict(file: UploadFile = File(...)):
         label = model.config.id2label.get(idx, str(idx))
         top.append({'label': label, 'confidence': round(score * 100, 1)})
     confidence = top[0]['confidence']
+    # Gemini is an optional second opinion; ResNet remains the primary classifier.
+    gemini_result = await asyncio.to_thread(
+        analyze_with_gemini, raw, file.content_type, top[0]['label']
+    )
     return {
         'model': MODEL_ID,
         'prediction': top[0]['label'],
         'confidence': confidence,
         'uncertain': confidence < 50,
         'top3': top,
-        'note': 'Mô hình được huấn luyện trên bộ ảnh PlantVillage. Kết quả chỉ mang tính tham khảo; ảnh thực địa có thể cho kết quả kém chính xác hơn.'
+        'gemini': gemini_result,
+        'note': 'ResNet18 được huấn luyện trên bộ ảnh PlantVillage. Phân tích Gemini là ý kiến tham khảo bổ sung. Kết quả từ ảnh không thay thế kiểm tra thực tế; ảnh thực địa có thể cho kết quả kém chính xác hơn.'
     }
